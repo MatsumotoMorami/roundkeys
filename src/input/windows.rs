@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::Binding;
+use crate::model::{Binding, MouseAxis, ScratchMode};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
@@ -105,6 +105,10 @@ struct Engine {
     recent_raw: HashMap<u16, Instant>,
     raw_keys: HashSet<(usize, u16)>,
     last_hid_status: Instant,
+    mouse_accum: [f64; 2],
+    last_raw_mouse: Option<Instant>,
+    last_abs_mouse: Option<(u16, i32, i32)>,
+    last_cursor: Option<(i32, i32)>,
 }
 thread_local! { static ENGINE:RefCell<Option<Engine>>=const{RefCell::new(None)}; }
 fn wide(s: &str) -> Vec<u16> {
@@ -141,7 +145,7 @@ pub fn run(shared: Shared) {
                 format!("输入窗口创建失败：{}", std::io::Error::last_os_error());
             return;
         }
-        // Register the keyboard separately so controller input survives a keyboard registration failure.
+        // Register the keyboard and mouse separately so controller input survives registration failures.
         let inputs: Vec<_> = [4, 5, 8]
             .iter()
             .map(|&usage| RAWINPUTDEVICE {
@@ -169,13 +173,21 @@ pub fn run(shared: Shared) {
         };
         let raw_keyboard =
             RegisterRawInputDevices(&keyboard, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0;
-        let status = if raw_keyboard {
-            "后台 Raw Input 键盘 + HID 监听".into()
-        } else {
-            format!(
-                "键盘 Raw Input 注册失败，回退到采样：{}",
+        let mouse = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 2,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        let raw_mouse = RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0;
+        let status = match (raw_keyboard, raw_mouse) {
+            (true, true) => "后台 Raw Input 键盘 / 鼠标 + HID 监听".into(),
+            (true, false) => "后台 Raw Input 键盘 + HID 监听（鼠标采样回退）".into(),
+            (false, true) => "后台 Raw Input 鼠标 + HID 监听（键盘采样回退）".into(),
+            (false, false) => format!(
+                "键盘/鼠标 Raw Input 注册失败，回退到采样：{}",
                 std::io::Error::last_os_error()
-            )
+            ),
         };
         let mut engine = Engine {
             shared: shared.clone(),
@@ -185,10 +197,18 @@ pub fn run(shared: Shared) {
             recent_raw: HashMap::new(),
             raw_keys: HashSet::new(),
             last_hid_status: Instant::now(),
+            mouse_accum: [0.0; 2],
+            last_raw_mouse: None,
+            last_abs_mouse: None,
+            last_cursor: None,
         };
         engine.discover();
         ENGINE.with(|e| *e.borrow_mut() = Some(engine));
-        shared.lock().unwrap().input_status = status;
+        {
+            let mut m = shared.lock().unwrap();
+            m.input_status = status;
+            m.notify();
+        }
         let mut message: MSG = zeroed();
         loop {
             // A busy Raw Input queue must still give direct HID reads and axis releases a turn.
@@ -205,6 +225,7 @@ pub fn run(shared: Shared) {
                 if let Some(e) = e.borrow_mut().as_mut() {
                     e.poll_hid();
                     e.poll_keyboard(raw_keyboard);
+                    e.poll_mouse();
                     e.expire();
                 }
             });
@@ -284,12 +305,7 @@ impl Engine {
     fn keyboard_event(&mut self, device: usize, code: u16, down: bool) {
         let alias = modifier(code);
         let mut m = self.shared.lock().unwrap();
-        let bound = |key| {
-            m.config
-                .lanes
-                .iter()
-                .any(|lane| lane.bindings.contains(&Binding::Keyboard { code: key }))
-        };
+        let bound = |key| m.config.uses_binding(Binding::Keyboard { code: key });
         let primary = bound(code) || m.capture.is_some();
         let generic = alias.filter(|&key| bound(key));
         if down && !primary && generic.is_none() {
@@ -386,7 +402,11 @@ impl Engine {
             .config
             .lanes
             .iter()
-            .flat_map(|lane| lane.bindings.iter())
+            .enumerate()
+            .filter(|(i, lane)| {
+                !m.config.is_scratch(*i) || lane.scratch_mode == ScratchMode::Standard
+            })
+            .flat_map(|(_, lane)| lane.bindings.iter())
             .filter_map(|b| match b {
                 Binding::Keyboard { code } => Some(*code),
                 _ => None,
@@ -412,6 +432,100 @@ impl Engine {
                 self.raw_keys
                     .retain(|&(_, c)| c != code && modifier(c) != Some(code));
                 m.transition(Binding::Keyboard { code }, false, now);
+            }
+        }
+    }
+    fn poll_mouse(&mut self) {
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            self.poll_mouse_with((pt.x, pt.y));
+        }
+    }
+    fn poll_mouse_with(&mut self, pos: (i32, i32)) {
+        let active = {
+            let m = self.shared.lock().unwrap();
+            m.config.uses_mouse_axis(MouseAxis::X) || m.config.uses_mouse_axis(MouseAxis::Y)
+        };
+        if !active {
+            self.last_cursor = Some(pos);
+            return;
+        }
+        let prev = self.last_cursor.replace(pos);
+        if self
+            .last_raw_mouse
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(40))
+        {
+            return;
+        }
+        if let Some((px, py)) = prev {
+            let (dx, dy) = ((pos.0 - px) as f64, (pos.1 - py) as f64);
+            if dx != 0.0 || dy != 0.0 {
+                self.mouse_move(dx, dy);
+            }
+        }
+    }
+    fn raw_mouse_event(&mut self, mouse: &RAWMOUSE) {
+        let mode = mouse.usFlags & (MOUSE_MOVE_ABSOLUTE | MOUSE_VIRTUAL_DESKTOP);
+        let (dx, dy) = if mode & MOUSE_MOVE_ABSOLUTE != 0 {
+            let prev = self
+                .last_abs_mouse
+                .replace((mode, mouse.lLastX, mouse.lLastY));
+            match prev.filter(|(m, _, _)| *m == mode) {
+                Some((_, px, py)) => (
+                    (mouse.lLastX - px) as f64 / 32.0,
+                    (mouse.lLastY - py) as f64 / 32.0,
+                ),
+                None => return,
+            }
+        } else {
+            self.last_abs_mouse = None;
+            (mouse.lLastX as f64, mouse.lLastY as f64)
+        };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        self.last_raw_mouse = Some(Instant::now());
+        self.last_cursor = None;
+        self.mouse_move(dx, dy);
+    }
+    fn mouse_move(&mut self, dx: f64, dy: f64) {
+        let mut m = self.shared.lock().unwrap();
+        let use_x = m.config.uses_mouse_axis(MouseAxis::X);
+        let use_y = m.config.uses_mouse_axis(MouseAxis::Y);
+        if !use_x {
+            self.mouse_accum[0] = 0.0;
+        }
+        if !use_y {
+            self.mouse_accum[1] = 0.0;
+        }
+        if (!use_x || dx == 0.0) && (!use_y || dy == 0.0) {
+            return;
+        }
+        let now = m.now();
+        let threshold = m.config.scratch_threshold;
+        let release_ms = m.config.scratch_release_ms;
+        for (idx, axis, delta, active) in
+            [(0, MouseAxis::X, dx, use_x), (1, MouseAxis::Y, dy, use_y)]
+        {
+            if !active || delta == 0.0 {
+                continue;
+            }
+            if self.mouse_accum[idx] != 0.0 && delta.signum() != self.mouse_accum[idx].signum() {
+                self.mouse_accum[idx] = 0.0;
+            }
+            self.mouse_accum[idx] += delta;
+            if self.mouse_accum[idx].abs() * 0.001 + 1e-12 >= threshold {
+                let direction = if self.mouse_accum[idx] > 0.0 { 1 } else { -1 };
+                self.mouse_accum[idx] = 0.0;
+                let binding = Binding::MouseAxis { axis, direction };
+                let reverse = Binding::MouseAxis {
+                    axis,
+                    direction: -direction,
+                };
+                m.transition(binding, true, now);
+                m.transition(reverse, false, now);
+                self.expiry.remove(&reverse);
+                self.expiry.insert(binding, now + release_ms);
             }
         }
     }
@@ -479,6 +593,7 @@ impl Engine {
             } else {
                 format!("已连接 {} 个 HID 控制器", m.devices.len())
             };
+            m.notify();
         }
     }
     fn read(&mut self, handle: HRAWINPUT) {
@@ -514,6 +629,10 @@ impl Engine {
                         key.Flags as u32 & RI_KEY_BREAK == 0,
                     );
                 }
+            } else if raw.header.dwType == RIM_TYPEMOUSE
+                && size >= header + size_of::<RAWMOUSE>() as u32
+            {
+                self.raw_mouse_event(&raw.data.mouse);
             } else if raw.header.dwType == RIM_TYPEHID {
                 if size < header + 8 {
                     return;

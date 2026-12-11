@@ -1,5 +1,21 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path, time::Instant};
+use std::{collections::HashSet, path::Path, sync::Arc, time::Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseAxis {
+    X,
+    Y,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScratchMode {
+    #[default]
+    Standard,
+    MouseX,
+    MouseY,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -14,6 +30,10 @@ pub enum Binding {
     ControllerAxis {
         device: u32,
         axis: u8,
+        direction: i8,
+    },
+    MouseAxis {
+        axis: MouseAxis,
         direction: i8,
     },
 }
@@ -33,6 +53,14 @@ impl Binding {
                 "HID {:04X} · {} {}",
                 device & 0xffff,
                 ["X", "Y", "Z", "Rx", "Ry", "Rz", "Slider", "Dial", "Wheel"][axis.min(8) as usize],
+                if direction > 0 { "+" } else { "−" }
+            ),
+            Self::MouseAxis { axis, direction } => format!(
+                "鼠标 {} {}",
+                match axis {
+                    MouseAxis::X => "X",
+                    MouseAxis::Y => "Y",
+                },
                 if direction > 0 { "+" } else { "−" }
             ),
         }
@@ -79,6 +107,7 @@ pub fn key_name(code: u16) -> String {
 pub struct Lane {
     pub label: String,
     pub color: [u8; 4],
+    pub scratch_mode: ScratchMode,
     pub bindings: Vec<Binding>,
 }
 impl Default for Lane {
@@ -86,6 +115,7 @@ impl Default for Lane {
         Self {
             label: "KEY".into(),
             color: [168, 199, 255, 255],
+            scratch_mode: ScratchMode::Standard,
             bindings: vec![],
         }
     }
@@ -139,6 +169,7 @@ impl Default for Config {
                     } else {
                         [160, 224, 228, 255]
                     },
+                    scratch_mode: ScratchMode::Standard,
                     bindings: if i == 0 {
                         vec![
                             Binding::Keyboard { code: 160 },
@@ -204,7 +235,11 @@ impl Config {
         } else {
             65.0
         };
-        for lane in &mut self.lanes {
+        let scratch_count = self.scratch_sides.len();
+        for (i, lane) in self.lanes.iter_mut().enumerate() {
+            if i >= scratch_count {
+                lane.scratch_mode = ScratchMode::Standard;
+            }
             lane.label = lane.label.chars().take(24).collect();
             lane.bindings.retain(|b| match b {
                 Binding::Keyboard { code } => *code <= 255,
@@ -212,6 +247,7 @@ impl Config {
                 Binding::ControllerAxis {
                     axis, direction, ..
                 } => *axis < 9 && [-1, 1].contains(direction),
+                Binding::MouseAxis { .. } => false,
             });
             lane.bindings.truncate(4);
         }
@@ -221,6 +257,7 @@ impl Config {
             Lane {
                 label: format!("SCR{}", index + 1),
                 color: [255, 163, 192, 255],
+                scratch_mode: ScratchMode::Standard,
                 bindings: vec![],
             }
         } else {
@@ -233,6 +270,7 @@ impl Config {
                 } else {
                     [170, 158, 255, 255]
                 },
+                scratch_mode: ScratchMode::Standard,
                 bindings: codes
                     .get(key)
                     .map(|&code| vec![Binding::Keyboard { code }])
@@ -242,6 +280,42 @@ impl Config {
     }
     pub fn is_scratch(&self, lane: usize) -> bool {
         lane < self.scratch_sides.len()
+    }
+    pub fn lane_responds_to(&self, lane: usize, binding: Binding) -> bool {
+        if lane >= self.lanes.len() {
+            return false;
+        }
+        if self.is_scratch(lane) {
+            match self.lanes[lane].scratch_mode {
+                ScratchMode::Standard => self.lanes[lane].bindings.contains(&binding),
+                ScratchMode::MouseX => matches!(
+                    binding,
+                    Binding::MouseAxis {
+                        axis: MouseAxis::X,
+                        direction: -1 | 1,
+                    }
+                ),
+                ScratchMode::MouseY => matches!(
+                    binding,
+                    Binding::MouseAxis {
+                        axis: MouseAxis::Y,
+                        direction: -1 | 1,
+                    }
+                ),
+            }
+        } else {
+            self.lanes[lane].bindings.contains(&binding)
+        }
+    }
+    pub fn uses_binding(&self, binding: Binding) -> bool {
+        (0..self.lanes.len()).any(|i| self.lane_responds_to(i, binding))
+    }
+    pub fn uses_mouse_axis(&self, axis: MouseAxis) -> bool {
+        let mode = match axis {
+            MouseAxis::X => ScratchMode::MouseX,
+            MouseAxis::Y => ScratchMode::MouseY,
+        };
+        (0..self.scratch_sides.len()).any(|i| self.lanes[i].scratch_mode == mode)
     }
     pub fn set_layout(&mut self, keys: usize, sides: Vec<ScratchSide>) {
         let old_scratch = self.scratch_sides.len();
@@ -409,6 +483,7 @@ pub struct Model {
     pub devices: Vec<(u32, String)>,
     pub last_input: String,
     pub demo: bool,
+    pub notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl Model {
     pub fn new(mut config: Config) -> Self {
@@ -430,18 +505,47 @@ impl Model {
             devices: vec![],
             last_input: "等待输入".into(),
             demo: false,
+            notifier: None,
+        }
+    }
+    pub fn notify(&self) {
+        if let Some(f) = &self.notifier {
+            f();
         }
     }
     pub fn apply_config(&mut self, mut config: Config) {
         config.normalize();
+        let now = self.now();
         if config.key_count != self.config.key_count
             || config.scratch_sides != self.config.scratch_sides
         {
-            self.clear(self.now());
+            self.clear(now);
             self.capture = None;
             self.counts = vec![0; config.lanes.len()];
+            self.config = config;
+            return;
+        }
+        let before = self.pressed();
+        if let Some((lane, _)) = self.capture
+            && config.is_scratch(lane)
+            && config.lanes[lane].scratch_mode != ScratchMode::Standard
+        {
+            self.capture = None;
         }
         self.config = config;
+        let after = self.pressed();
+        for i in 0..self.config.lanes.len() {
+            if before[i] && !after[i] {
+                self.release(i, now);
+            } else if !before[i] && after[i] {
+                self.counts[i] += 1;
+                self.strokes.push(Stroke {
+                    lane: i,
+                    start: now,
+                    end: None,
+                });
+            }
+        }
     }
     pub fn now(&self) -> f64 {
         self.epoch.elapsed().as_secs_f64() * 1000.0
@@ -450,24 +554,30 @@ impl Model {
         (0..self.config.lanes.len())
             .map(|i| {
                 !self.paused
-                    && self.config.lanes[i]
-                        .bindings
+                    && self
+                        .down
                         .iter()
-                        .any(|b| self.down.contains(b))
+                        .any(|&b| self.config.lane_responds_to(i, b))
             })
             .collect()
     }
     pub fn transition(&mut self, binding: Binding, down: bool, at: f64) {
+        let mut changed = false;
         if down && !self.down.contains(&binding) {
             self.last_input = binding.label();
+            changed = true;
         }
         if down
-            && let Some((lane, slot)) = self
-                .capture
-                .filter(|(lane, _)| *lane < self.config.lanes.len())
+            && !matches!(binding, Binding::MouseAxis { .. })
+            && let Some((lane, slot)) = self.capture.filter(|(lane, _)| {
+                *lane < self.config.lanes.len()
+                    && (!self.config.is_scratch(*lane)
+                        || self.config.lanes[*lane].scratch_mode == ScratchMode::Standard)
+            })
         {
             if binding == (Binding::Keyboard { code: 27 }) {
                 self.capture = None;
+                self.notify();
                 return;
             }
             if !self.down.contains(&binding) {
@@ -481,6 +591,7 @@ impl Model {
                 self.capture_version += 1;
                 self.clear(at);
                 self.down.insert(binding);
+                self.notify();
                 return;
             }
         }
@@ -492,7 +603,7 @@ impl Model {
                 .enumerate()
                 .take(self.config.scratch_sides.len())
             {
-                if pressed && self.config.lanes[i].bindings.contains(&binding) {
+                if pressed && self.config.lane_responds_to(i, binding) {
                     self.release(i, at);
                     self.counts[i] += 1;
                     self.strokes.push(Stroke {
@@ -500,13 +611,14 @@ impl Model {
                         start: at,
                         end: None,
                     });
+                    changed = true;
                 }
             }
         }
         if down {
-            self.down.insert(binding);
+            changed |= self.down.insert(binding);
         } else {
-            self.down.remove(&binding);
+            changed |= self.down.remove(&binding);
         }
         let after = self.pressed();
         for i in 0..self.config.lanes.len() {
@@ -517,12 +629,17 @@ impl Model {
                     start: at,
                     end: None,
                 });
+                changed = true;
             }
             if before[i] && !after[i] {
                 self.release(i, at);
+                changed = true;
             }
         }
         self.prune(at);
+        if changed {
+            self.notify();
+        }
     }
     fn release(&mut self, lane: usize, at: f64) {
         if let Some(s) = self
@@ -537,6 +654,7 @@ impl Model {
     pub fn clear(&mut self, _at: f64) {
         self.strokes.clear();
         self.down.clear();
+        self.notify();
     }
     pub fn prune(&mut self, now: f64) {
         let lifetime = (self.config.trail_height as f64 / self.config.speed as f64) * 1000.0
@@ -771,5 +889,66 @@ mod tests {
             vec![Binding::Keyboard { code: 65 }]
         );
         assert!(m.strokes.is_empty());
+    }
+    #[test]
+    fn scratch_mouse_modes_only_respond_to_matching_axis_and_preserve_bindings() {
+        let mut c = Config::default();
+        c.set_layout(7, vec![ScratchSide::Left, ScratchSide::Right]);
+        let saved_bindings = c.lanes[0].bindings.clone();
+        c.lanes[0].scratch_mode = ScratchMode::MouseX;
+        c.lanes[1].scratch_mode = ScratchMode::MouseY;
+        let mut m = Model::new(c);
+        // Keyboard bindings on lane 0 are ignored while in MouseX mode.
+        m.transition(Binding::Keyboard { code: 160 }, true, 10.0);
+        assert!(!m.pressed()[0]);
+        assert_eq!(m.counts[0], 0);
+        m.transition(Binding::Keyboard { code: 160 }, false, 20.0);
+        // Mouse movement does not hijack key binding capture.
+        let original_key = m.config.lanes[2].bindings.clone();
+        m.capture = Some((2, 0));
+        let xp = Binding::MouseAxis {
+            axis: MouseAxis::X,
+            direction: 1,
+        };
+        let xn = Binding::MouseAxis {
+            axis: MouseAxis::X,
+            direction: -1,
+        };
+        let yp = Binding::MouseAxis {
+            axis: MouseAxis::Y,
+            direction: 1,
+        };
+        m.transition(xp, true, 30.0);
+        assert_eq!(m.capture, Some((2, 0)));
+        assert_eq!(m.config.lanes[2].bindings, original_key);
+        m.capture = None;
+        assert_eq!(m.counts[0], 1);
+        assert_eq!(m.counts[1], 0);
+        // Reversing X direction splits the scratch stroke on lane 0 without touching lane 1.
+        m.transition(xn, true, 50.0);
+        m.transition(xp, false, 50.0);
+        assert_eq!(m.counts[0], 2);
+        assert_eq!(m.last_input, "鼠标 X −");
+        // Y movement independently drives lane 1.
+        m.transition(yp, true, 60.0);
+        assert_eq!(m.counts[1], 1);
+        assert!(m.pressed()[0] && m.pressed()[1]);
+        // Switching lane 0 back to Standard releases the active mouse stroke and restores bindings.
+        let mut next = m.config.clone();
+        next.lanes[0].scratch_mode = ScratchMode::Standard;
+        m.apply_config(next);
+        assert!(!m.pressed()[0]);
+        assert!(
+            m.strokes
+                .iter()
+                .filter(|s| s.lane == 0)
+                .all(|s| s.end.is_some())
+        );
+        assert_eq!(m.config.lanes[0].bindings, saved_bindings);
+        // Config serialization preserves scratch_mode.
+        let restored: Config =
+            serde_json::from_str(&serde_json::to_string(&m.config).unwrap()).unwrap();
+        assert_eq!(restored.lanes[0].scratch_mode, ScratchMode::Standard);
+        assert_eq!(restored.lanes[1].scratch_mode, ScratchMode::MouseY);
     }
 }

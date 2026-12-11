@@ -11,6 +11,10 @@ fn engine() -> Engine {
         recent_raw: HashMap::new(),
         raw_keys: HashSet::new(),
         last_hid_status: Instant::now(),
+        mouse_accum: [0.0; 2],
+        last_raw_mouse: None,
+        last_abs_mouse: None,
+        last_cursor: None,
     }
 }
 
@@ -105,4 +109,56 @@ fn hid_taps_survive_a_silent_source_and_delayed_copies() {
         // may equal its own previous sample but still change the current state.
         assert!(s.accept(first, &[1], now + Duration::from_secs(1)));
     }
+}
+
+#[test]
+fn mouse_x_and_y_compatibility_modes_accumulate_reverse_and_fallback() {
+    let mut e = engine();
+    {
+        let mut m = e.shared.lock().unwrap();
+        m.config.lanes[0].scratch_mode = ScratchMode::MouseX;
+        m.config.scratch_threshold = 0.003;
+        m.config.scratch_release_ms = 50.0;
+    }
+    // Sub-threshold jitter with sign reversals does not trigger the turntable.
+    for dx in [1, -1, 2] {
+        e.raw_mouse_event(&RAWMOUSE {
+            lLastX: dx,
+            ..Default::default()
+        });
+    }
+    assert!(!e.shared.lock().unwrap().pressed()[0]);
+    // Reaching 3 counts in X triggers the turntable; Y movement is ignored in X mode.
+    e.raw_mouse_event(&RAWMOUSE {
+        lLastX: 1,
+        lLastY: 25,
+        ..Default::default()
+    });
+    assert!(e.shared.lock().unwrap().pressed()[0]);
+    assert_eq!(e.shared.lock().unwrap().counts[0], 1);
+    // Cursor fallback stays quiet while raw mouse input is active.
+    e.poll_mouse_with((100, 100));
+    e.poll_mouse_with((50, 100));
+    assert_eq!(e.shared.lock().unwrap().counts[0], 1);
+    // Reversing X by 3 counts splits into a second scratch stroke.
+    e.raw_mouse_event(&RAWMOUSE {
+        lLastX: -3,
+        ..Default::default()
+    });
+    assert_eq!(e.shared.lock().unwrap().counts[0], 2);
+    // Expiring releases the held scratch stroke.
+    for time in e.expiry.values_mut() {
+        *time = -1.0;
+    }
+    e.expire();
+    assert!(!e.shared.lock().unwrap().pressed()[0]);
+    // Switch to Y compatibility mode and verify cursor fallback when raw mouse is silent.
+    e.last_raw_mouse = None;
+    e.shared.lock().unwrap().config.lanes[0].scratch_mode = ScratchMode::MouseY;
+    e.poll_mouse_with((10, 10));
+    e.poll_mouse_with((40, 10)); // X-only move ignored in Y mode
+    assert_eq!(e.shared.lock().unwrap().counts[0], 2);
+    e.poll_mouse_with((40, 14)); // Y move triggers
+    assert!(e.shared.lock().unwrap().pressed()[0]);
+    assert_eq!(e.shared.lock().unwrap().counts[0], 3);
 }

@@ -1,5 +1,5 @@
 use crate::Shared;
-use crate::model::{Config, ScratchSide, Snapshot};
+use crate::model::{Config, ScratchMode, ScratchSide, Snapshot};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2,
 };
@@ -68,7 +68,12 @@ impl App {
             .text_styles
             .insert(egui::TextStyle::Body, FontId::proportional(15.0));
         ctx.set_style(style);
-        let config = shared.lock().unwrap().config.clone();
+        let config = {
+            let mut m = shared.lock().unwrap();
+            let repaint = ctx.clone();
+            m.notifier = Some(std::sync::Arc::new(move || repaint.request_repaint()));
+            m.config.clone()
+        };
         let (presets, preset_error) = match crate::presets::discover(&path) {
             Ok(ids) => (ids, None),
             Err(e) => (vec![1, 2], Some(format!("预设读取失败：{e}"))),
@@ -168,6 +173,7 @@ impl App {
         });
         ui.add_space(8.0);
         let selected = self.selected;
+        let is_scratch = self.config.is_scratch(selected);
         let lane = &mut self.config.lanes[selected];
         ui.horizontal(|ui| {
             ui.label("显示文字");
@@ -177,38 +183,59 @@ impl App {
             ui.label("颜色");
             ui.color_edit_button_srgba_unmultiplied(&mut lane.color);
         });
-        let mut remove = None;
-        for slot in 0..lane.bindings.len() {
-            ui.horizontal(|ui| {
-                let waiting = capture == Some((selected, slot));
-                let label = if waiting {
-                    "等待输入…".into()
-                } else {
-                    lane.bindings[slot].label()
-                };
-                if ui
-                    .add_sized([230.0, 38.0], egui::Button::new(label).selected(waiting))
-                    .clicked()
-                {
-                    self.shared.lock().unwrap().capture = Some((selected, slot));
-                }
-                if ui.small_button("×").clicked() {
-                    remove = Some(slot);
-                }
+        if is_scratch {
+            ui.label("转盘模式");
+            ui.push_id(("scratch_mode_selected", selected), |ui| {
+                scratch_mode_selector(ui, &mut lane.scratch_mode);
             });
         }
-        if let Some(slot) = remove {
-            lane.bindings.remove(slot);
-            let mut m = self.shared.lock().unwrap();
-            let now = m.now();
-            m.capture = None;
-            m.clear(now);
-        }
-        if lane.bindings.len() < 4 && ui.button("＋ 添加另一种输入").clicked() {
-            self.shared.lock().unwrap().capture = Some((selected, lane.bindings.len()));
-        }
-        if capture.is_some() && ui.button("取消绑定").clicked() {
-            self.shared.lock().unwrap().capture = None;
+        if is_scratch && lane.scratch_mode != ScratchMode::Standard {
+            let axis = if lane.scratch_mode == ScratchMode::MouseX {
+                "X"
+            } else {
+                "Y"
+            };
+            ui.label(
+                RichText::new(format!(
+                    "仅监听鼠标 {axis} 轴移动并模拟转盘；切回「标准绑定」可恢复原有按键与手台设置。"
+                ))
+                .size(13.0)
+                .color(Color32::from_gray(170)),
+            );
+        } else {
+            let mut remove = None;
+            for slot in 0..lane.bindings.len() {
+                ui.horizontal(|ui| {
+                    let waiting = capture == Some((selected, slot));
+                    let label = if waiting {
+                        "等待输入…".into()
+                    } else {
+                        lane.bindings[slot].label()
+                    };
+                    if ui
+                        .add_sized([230.0, 38.0], egui::Button::new(label).selected(waiting))
+                        .clicked()
+                    {
+                        self.shared.lock().unwrap().capture = Some((selected, slot));
+                    }
+                    if ui.small_button("×").clicked() {
+                        remove = Some(slot);
+                    }
+                });
+            }
+            if let Some(slot) = remove {
+                lane.bindings.remove(slot);
+                let mut m = self.shared.lock().unwrap();
+                let now = m.now();
+                m.capture = None;
+                m.clear(now);
+            }
+            if lane.bindings.len() < 4 && ui.button("＋ 添加另一种输入").clicked() {
+                self.shared.lock().unwrap().capture = Some((selected, lane.bindings.len()));
+            }
+            if capture.is_some() && ui.button("取消绑定").clicked() {
+                self.shared.lock().unwrap().capture = None;
+            }
         }
         ui.add_space(10.0);
         ui.label(
@@ -267,6 +294,28 @@ impl App {
             ui.label("未连接 HID 手台");
         }
         ui.add_space(8.0);
+        if !self.config.scratch_sides.is_empty() {
+            ui.label("转盘模式");
+            let multi = self.config.scratch_sides.len() > 1;
+            for i in 0..self.config.scratch_sides.len() {
+                ui.push_id(("scratch_mode_quick", i), |ui| {
+                    if multi {
+                        let side = if self.config.scratch_sides[i] == ScratchSide::Left {
+                            "左"
+                        } else {
+                            "右"
+                        };
+                        ui.label(
+                            RichText::new(format!("{side}皿{}", i + 1))
+                                .size(13.0)
+                                .color(Color32::from_gray(180)),
+                        );
+                    }
+                    scratch_mode_selector(ui, &mut self.config.lanes[i].scratch_mode);
+                });
+            }
+            ui.add_space(4.0);
+        }
         ui.label("转盘感应");
         ui.add(
             egui::Slider::new(&mut self.config.scratch_threshold, 0.00001..=0.05)
@@ -665,7 +714,14 @@ impl eframe::App for App {
         {
             self.save();
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        if demo || !snapshot.strokes.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.dirty.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] {
+        Color32::from_rgb(16, 20, 32).to_normalized_gamma_f32()
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         if self.dirty.is_some() {
@@ -674,6 +730,14 @@ impl eframe::App for App {
     }
 }
 
+fn scratch_mode_selector(ui: &mut egui::Ui, mode: &mut ScratchMode) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.selectable_value(mode, ScratchMode::Standard, "标准绑定");
+        ui.selectable_value(mode, ScratchMode::MouseX, "X轴兼容模式");
+        ui.selectable_value(mode, ScratchMode::MouseY, "Y轴兼容模式");
+    });
+}
 fn color(c: [u8; 4], alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(
         c[0],

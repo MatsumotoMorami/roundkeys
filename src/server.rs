@@ -24,11 +24,17 @@ pub fn start(shared: Shared, port: u16) {
                 match tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
                     Ok(x) => x,
                     Err(e) => {
-                        shared.lock().unwrap().server_status = format!("OBS 服务启动失败：{e}");
+                        let mut m = shared.lock().unwrap();
+                        m.server_status = format!("OBS 服务启动失败：{e}");
+                        m.notify();
                         return;
                     }
                 };
-            shared.lock().unwrap().server_status = format!("http://127.0.0.1:{port}/overlay");
+            {
+                let mut m = shared.lock().unwrap();
+                m.server_status = format!("http://127.0.0.1:{port}/overlay");
+                m.notify();
+            }
             let app = Router::new()
                 .route("/overlay", get(|| async { Html(PAGE) }))
                 .route("/", get(|| async { Html(PAGE) }))
@@ -37,7 +43,9 @@ pub fn start(shared: Shared, port: u16) {
                 .route("/ws", get(ws))
                 .with_state(shared.clone());
             if let Err(e) = axum::serve(listener, app).await {
-                shared.lock().unwrap().server_status = format!("OBS 服务中断：{e}");
+                let mut m = shared.lock().unwrap();
+                m.server_status = format!("OBS 服务中断：{e}");
+                m.notify();
             }
         });
     });
@@ -53,8 +61,19 @@ async fn health(State(shared): State<Shared>) -> impl IntoResponse {
 }
 async fn ws(State(shared): State<Shared>, upgrade: WebSocketUpgrade) -> impl IntoResponse {
     upgrade.on_upgrade(move|socket| async move {
-        shared.lock().unwrap().clients+=1;
-        struct Client(Shared);impl Drop for Client { fn drop(&mut self){let mut m=self.0.lock().unwrap();m.clients=m.clients.saturating_sub(1);} }
+        {
+            let mut m = shared.lock().unwrap();
+            m.clients += 1;
+            m.notify();
+        }
+        struct Client(Shared);
+        impl Drop for Client {
+            fn drop(&mut self) {
+                let mut m = self.0.lock().unwrap();
+                m.clients = m.clients.saturating_sub(1);
+                m.notify();
+            }
+        }
         let _client=Client(Arc::clone(&shared));
         let (mut sender,mut receiver)=socket.split();
         let mut tick=tokio::time::interval(std::time::Duration::from_millis(16));

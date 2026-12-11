@@ -56,7 +56,8 @@ fn main() -> eframe::Result {
     }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1110.0, 790.0])
-        .with_min_inner_size([940.0, 650.0]);
+        .with_min_inner_size([940.0, 650.0])
+        .with_transparent(false);
     if std::env::args().any(|a| a == "--capture-ui") {
         viewport = viewport
             .with_position([-4000.0, -4000.0])
@@ -65,6 +66,7 @@ fn main() -> eframe::Result {
     }
     let options = eframe::NativeOptions {
         viewport,
+        vsync: false,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
